@@ -1,0 +1,241 @@
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath 'io.github.java-diff-utils:java-diff-utils:4.18'
+    }
+}
+
+plugins {
+    id 'application'
+}
+
+def dex2jarZipURL = providers.gradleProperty('dex2jarZipURL').get()
+def dex2jarZip = layout.buildDirectory.file("downloads/dex2jar.zip")
+def dex2jarSourceDir = layout.projectDirectory.dir("dex2jar/dex2jar-b5bda4fb4935ae8b3869b422454ae3b3896c7bc1")
+def dex2jarPatchesDir = layout.projectDirectory.dir("patches")
+
+application {
+    mainClass = 'me.scrap.scrap2pc.Main'
+}
+
+tasks.register('downloadDex2Jar') {
+    outputs.file(dex2jarZip)
+
+    doLast {
+        def file = dex2jarZip.get().asFile
+        file.parentFile.mkdirs()
+
+        new URL(dex2jarZipURL).withInputStream { input ->
+            file.withOutputStream { output ->
+                output << input
+            }
+        }
+    }
+}
+
+tasks.register('unzipDex2Jar', Copy) {
+    // TODO: actually keep track if it's changed to avoid re-extracting when unnecessary
+    dependsOn 'downloadDex2Jar', 'cleanDex2Jar'
+
+    outputs.upToDateWhen { false }
+
+    from {
+        zipTree(dex2jarZip.get().asFile)
+    }
+
+    into layout.projectDirectory.dir("dex2jar")
+}
+
+def readHunkLines(List<String> section, String marker) {
+    def result = []
+    def remaining = 0
+
+    section.each { line ->
+        def hunk = line =~ /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@.*/
+
+        if (hunk.matches()) {
+            def count = hunk.group(marker == '-' ? 1 : 2)
+            remaining = count == null ? 1 : count.toInteger()
+        } else if (remaining > 0 && line.startsWith(marker)) {
+            result << line.substring(1)
+            remaining--
+        }
+    }
+
+    if (remaining != 0) {
+        throw new GradleException("Truncated hunk in patch: ${section[0]}")
+    }
+
+    return result
+}
+
+tasks.register('patch') {
+    dependsOn 'unzipDex2Jar'
+
+    doLast {
+        def patches = dex2jarPatchesDir.asFile.listFiles()
+            ?.findAll { it.isFile() && it.name.endsWith('.patch') }
+            ?.sort { it.name }
+
+        if (!patches) {
+            throw new GradleException("No patches found")
+        }
+
+        patches.each { patchFile ->
+            println "Applying ${patchFile.name}"
+
+            def lines = patchFile.readLines('UTF-8')
+
+            def sections = []
+            def current = []
+
+            lines.each { line ->
+                if (line.startsWith('diff --git')) {
+                    if (current) sections << current
+                    current = []
+                }
+
+                current << line
+            }
+
+            if (current) sections << current
+
+            sections.each { section ->
+                def oldHeader = section.find { it.startsWith('--- ') }
+                def newHeader = section.find { it.startsWith('+++ ') }
+
+                def isNew = section.any { it.startsWith('new file mode ') }
+                def isDeleted = section.any { it.startsWith('deleted file mode ') }
+
+                if (section.any { it.startsWith('GIT binary patch') || it.startsWith('Binary files ') }) {
+                    throw new GradleException("Binary patches are not supported: ${patchFile.name}")
+                }
+
+                def oldPath
+                def newPath
+
+
+                if (oldHeader && newHeader) {
+                    oldPath = oldHeader.substring(4).split('\\t')[0]
+                    newPath = newHeader.substring(4).split('\\t')[0]
+                    isNew = isNew || oldPath == '/dev/null'
+                    isDeleted = isDeleted || newPath == '/dev/null'
+                } else {
+                    def header = section[0] =~ /^diff --git a\/(.+) b\/\1$/
+
+                    if (!(isNew || isDeleted) || !header.matches()) {
+                        throw new GradleException("Invalid patch: ${patchFile.name}")
+                    }
+
+                    oldPath = 'a/' + header.group(1)
+                    newPath = 'b/' + header.group(1)
+                }
+
+                def path = isDeleted ? oldPath : newPath
+                def prefix = isDeleted ? 'a/' : 'b/'
+                def relativePath = path.startsWith(prefix)
+                    ? path.substring(2)
+                    : path
+
+                def target = new File(dex2jarSourceDir.asFile, relativePath).canonicalFile
+
+                if (!target.toPath().startsWith(dex2jarSourceDir.asFile.canonicalFile.toPath())) {
+                    throw new GradleException("Invalid patch path: ${relativePath}")
+                }
+
+                if (isNew) {
+                    if (target.exists()) {
+                        throw new GradleException("File already exists: ${target}")
+                    }
+
+                    def content = readHunkLines(section, '+')
+
+                    def noNewline = section.any { it.startsWith('\\ No newline') }
+                    def text = content.join(System.lineSeparator())
+
+                    if (content && !noNewline) {
+                        text += System.lineSeparator();
+                    }
+
+                    target.parentFile.mkdirs()
+                    target.write(text, 'UTF-8')
+
+                    if (section.contains('new file mode 100755')) {
+                        target.setExecutable(true, false)
+                    }
+
+                    println "Created: ${relativePath}"
+                    return
+                }
+
+                if (!target.isFile()) {
+                    throw new GradleException("File not found: ${target}")
+                }
+
+                def original = target.readLines('UTF-8')
+
+                if (isDeleted) {
+                    if (original != readHunkLines(section, '-')) {
+                        throw new GradleException("File to delete does not match patch: ${relativePath}")
+                    }
+
+                    if (!target.delete()) {
+                        throw new GradleException("Could not delete: ${target}")
+                    }
+
+                    println "Deleted: ${relativePath}"
+                    return
+                }
+
+                def parsed = com.github.difflib.UnifiedDiffUtils
+                    .parseUnifiedDiff(section)
+
+                def patched = com.github.difflib.DiffUtils
+                    .patch(original, parsed)
+
+                target.write(patched.join(System.lineSeparator()) + System.lineSeparator(), 'UTF-8')
+
+                println "Patched: ${relativePath}"
+            }
+        }
+    }
+}
+
+tasks.register('buildDex2Jar', Exec) {
+    dependsOn 'patch'
+
+    workingDir dex2jarSourceDir.asFile
+
+    if (System.getProperty('os.name').toLowerCase().contains('win')) {
+        commandLine 'cmd.exe', '/c', 'gradlew.bat', ':dex-tools:fatJar'
+    } else {
+        commandLine './gradlew', ':dex-tools:fatJar'
+    }
+}
+
+tasks.register('cleanDex2Jar', Delete) {
+    delete dex2jarSourceDir
+}
+
+tasks.register('buildAndCopy') {
+    dependsOn 'buildDex2Jar'
+
+    def source = dex2jarSourceDir.file('dex-tools/build/libs/d2j-2.x-all.jar').asFile
+    def target = rootProject.file('data/d2j/d2j.jar')
+
+    doLast {
+        if (!source.isFile()) {
+            throw new GradleException("Jar not found: ${source}")
+        }
+
+        target.parentFile.mkdirs()
+        java.nio.file.Files.copy(source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+tasks.named('build') {
+    dependsOn 'buildAndCopy'
+}

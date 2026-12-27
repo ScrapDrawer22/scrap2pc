@@ -1,0 +1,86 @@
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.commons.ClassRemapper
+import org.objectweb.asm.commons.Remapper
+
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'org.ow2.asm:asm-commons:9.7.1'
+    }
+}
+
+plugins {
+    id 'application'
+}
+
+def lwjgl = '3.3.6'
+
+dependencies {
+    implementation files(rootProject.file("data/gamejar/game.jar"))
+
+    ['lwjgl', 'lwjgl-glfw', 'lwjgl-opengl'].each { m ->
+        implementation "org.lwjgl:$m:$lwjgl"
+        ['natives-windows', 'natives-linux'].each { n ->
+            runtimeOnly "org.lwjgl:$m:$lwjgl:$n"
+        }
+    }
+
+    runtimeOnly 'com.badlogicgames.gdx:gdx-platform:1.13.1:natives-desktop'
+}
+
+application {
+    mainClass = 'Wrapper'
+
+    applicationDefaultJvmArgs = ['-Xverify:none']
+}
+
+def userDataDir = new File(System.getenv('APPDATA') ?: System.getProperty('user.home'), '.scrapclicker2')
+
+tasks.named('run', JavaExec) {
+    workingDir = rootProject.file(System.getProperty('gamedata') ?: userDataDir)
+    systemProperty 'gamedata', workingDir.absolutePath
+
+    doFirst {
+        workingDir.mkdirs()
+    }
+}
+
+run {
+    systemProperty 'assets', System.getProperty('assets', rootProject.file("data/assets").toPath().toString())
+}
+
+compileJava {
+    options.incremental = false
+    doLast {
+        def target = 'com/scrap/clicker/android/AndroidLauncher'
+        def moved = { String name -> name == 'AndroidLauncher' || name.startsWith('AndroidLauncher$') }
+        def remapper = new Remapper() {
+            @Override
+            String map(String name) {
+                moved(name) ? target + name.substring('AndroidLauncher'.length()) : name
+            }
+        }
+        def out = destinationDirectory.get().asFile
+        fileTree(out).matching { include '**/*.class' }.files.each { f ->
+            def writer = new ClassWriter(0);
+            new ClassReader(f.bytes).accept(new ClassRemapper(writer, remapper), 0)
+            def name = f.name - '.class'
+            def dest = f.parentFile == out && moved(name) ? new File(out, remapper.map(name) + '.class') : f
+            dest.parentFile.mkdirs()
+            dest.bytes = writer.toByteArray()
+            if (dest != f) f.delete()
+        }
+    }
+}
+
+
+tasks.register('prepareLibs', Sync) {
+    from(configurations.runtimeClasspath) {
+        exclude 'game.jar'
+    }
+
+    into rootProject.file('data/libs')
+}

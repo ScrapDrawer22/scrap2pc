@@ -1,0 +1,17 @@
+plugins {
+    id 'application'
+}
+
+application {
+    mainClass = 'me.scrap.scrap2pc.Main'
+}
+
+tasks.named('run', JavaExec) {
+    workingDir = file("${rootDir}/data")
+
+    doFirst {
+        if (!rootProject.file('data/d2j/d2j.jar').isFile()) {
+            logger.warn('WARNING: d2j.jar not found, run :d2j:build');
+        }
+    }
+}

@@ -1,0 +1,173 @@
+diff --git a/dex-ir/src/main/java/com/googlecode/dex2jar/ir/ts/NewTransformer.java b/dex-ir/src/main/java/com/googlecode/dex2jar/ir/ts/NewTransformer.java
+index 6408774..a16bd5c 100644
+--- a/dex-ir/src/main/java/com/googlecode/dex2jar/ir/ts/NewTransformer.java
++++ b/dex-ir/src/main/java/com/googlecode/dex2jar/ir/ts/NewTransformer.java
+@@ -69,6 +69,33 @@ public class NewTransformer implements Transformer {
+ 
+     }
+ 
++    /** R8 may remove a trivial constructor and call the parent's. Keep the type that NEW asked for. */
++    public static final java.util.Set<String> REDIRECTED = java.util.concurrent.ConcurrentHashMap.newKeySet();
++
++    /**
++     * A redirected constructor gets an extra, unused parameter of this type, so it can never
++     * be confused with a constructor that the class already has.
++     */
++    public static final String MARKER = "Lr8/Ctor;";
++
++    static InvokeExpr newInstance(NewExpr n, InvokeExpr init, Value[] ops) {
++        if (n.type.equals(init.getOwner())) {
++            return Exprs.nInvokeNew(ops, init.getArgs(), init.getOwner());
++        }
++        StringBuilder desc = new StringBuilder("(");
++        for (String a : init.getArgs()) desc.append(a);
++        REDIRECTED.add(internal(n.type) + " " + internal(init.getOwner()) + " " + desc.append(")V"));
++        String[] args = Arrays.copyOf(init.getArgs(), init.getArgs().length + 1);
++        args[args.length - 1] = MARKER;
++        Value[] more = Arrays.copyOf(ops, ops.length + 1);
++        more[more.length - 1] = Exprs.nNull();
++        return Exprs.nInvokeNew(more, args, n.type);
++    }
++
++    private static String internal(String desc) {
++        return desc.substring(1, desc.length() - 1);
++    }
++
+     void replaceX(IrMethod method) {
+         final Map<Local, TObject> init = new HashMap<>();
+         for (Stmt p : method.stmts) {
+@@ -104,7 +131,7 @@ public class NewTransformer implements Transformer {
+                         NewExpr newExpr = (NewExpr) ie.getOps()[0];
+                         if (newExpr != null) {
+                             Value[] nOps = Arrays.copyOfRange(orgOps, 1, orgOps.length);
+-                            InvokeExpr invokeNew = Exprs.nInvokeNew(nOps, ie.getArgs(), ie.getOwner());
++                            InvokeExpr invokeNew = newInstance(newExpr, ie, nOps);
+                             method.stmts.insertBefore(p, Stmts.nVoidInvoke(invokeNew));
+                             it.remove();
+                         }
+@@ -156,7 +183,7 @@ public class NewTransformer implements Transformer {
+             InvokeExpr ie = findInvokeExpr(obj.invokeStmt);
+             Value[] orgOps = ie.getOps();
+             Value[] nOps = Arrays.copyOfRange(orgOps, 1, orgOps.length);
+-            InvokeExpr invokeNew = Exprs.nInvokeNew(nOps, ie.getArgs(), ie.getOwner());
++            InvokeExpr invokeNew = newInstance((NewExpr) obj.init.getOp2(), ie, nOps);
+             method.stmts.replace(obj.invokeStmt, Stmts.nAssign(obj.local, invokeNew));
+         }
+     }
+diff --git a/dex-translator/src/main/java/com/googlecode/d2j/dex/ConstructorRestorer.java b/dex-translator/src/main/java/com/googlecode/d2j/dex/ConstructorRestorer.java
+new file mode 100644
+index 0000000..d65ea0b
+--- /dev/null
++++ b/dex-translator/src/main/java/com/googlecode/d2j/dex/ConstructorRestorer.java
+@@ -0,0 +1,76 @@
++package com.googlecode.d2j.dex;
++
++import com.googlecode.dex2jar.ir.ts.NewTransformer;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import org.objectweb.asm.ClassReader;
++import org.objectweb.asm.ClassVisitor;
++import org.objectweb.asm.ClassWriter;
++import org.objectweb.asm.MethodVisitor;
++import org.objectweb.asm.Opcodes;
++import org.objectweb.asm.Type;
++
++/** Adds the constructors that {@link NewTransformer} calls for classes whose own were removed by R8. */
++final class ConstructorRestorer {
++
++    static void restore(Path dist) throws IOException {
++        Map<String, List<String[]>> byClass = new HashMap<>();
++        for (String redirected : NewTransformer.REDIRECTED) {
++            String[] p = redirected.split(" "); // class, constructor owner, descriptor
++            byClass.computeIfAbsent(p[0], k -> new ArrayList<>()).add(p);
++        }
++        if (byClass.isEmpty()) {
++            return;
++        }
++        int count = 0;
++        for (Map.Entry<String, List<String[]>> e : byClass.entrySet()) {
++            Path file = dist.resolve(e.getKey() + ".class");
++            if (!Files.exists(file)) {
++                System.err.println("Cannot restore constructors, class not written: " + e.getKey());
++                continue;
++            }
++            Files.write(file, addConstructors(Files.readAllBytes(file), e.getValue()));
++            count += e.getValue().size();
++        }
++        ClassWriter marker = new ClassWriter(0);
++        marker.visit(Opcodes.V1_6, Opcodes.ACC_PUBLIC, "r8/Ctor", null, "java/lang/Object", null);
++        marker.visitEnd();
++        Files.createDirectories(dist.resolve("r8"));
++        Files.write(dist.resolve("r8/Ctor.class"), marker.toByteArray());
++        System.out.println("Restored " + count + " constructors");
++    }
++
++    private static byte[] addConstructors(byte[] bytes, final List<String[]> constructors) {
++        ClassWriter writer = new ClassWriter(0);
++        new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9, writer) {
++            @Override
++            public void visitEnd() {
++                for (String[] c : constructors) {
++                    String owner = c[1];
++                    String desc = c[2];
++                    String marked = desc.replace(")V", NewTransformer.MARKER + ")V");
++                    MethodVisitor mv = super.visitMethod(Opcodes.ACC_PUBLIC, "<init>", marked, null, null);
++                    mv.visitCode();
++                    mv.visitVarInsn(Opcodes.ALOAD, 0);
++                    int slot = 1;
++                    for (Type t : Type.getArgumentTypes(desc)) {
++                        mv.visitVarInsn(t.getOpcode(Opcodes.ILOAD), slot);
++                        slot += t.getSize();
++                    }
++                    mv.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, "<init>", desc, false);
++                    mv.visitInsn(Opcodes.RETURN);
++                    int size = Type.getArgumentsAndReturnSizes(marked) >> 2;
++                    mv.visitMaxs(size, size);
++                    mv.visitEnd();
++                }
++                super.visitEnd();
++            }
++        }, 0);
++        return writer.toByteArray();
++    }
++}
+diff --git a/dex-translator/src/main/java/com/googlecode/d2j/dex/Dex2jar.java b/dex-translator/src/main/java/com/googlecode/d2j/dex/Dex2jar.java
+index fd91f99..37e2486 100644
+--- a/dex-translator/src/main/java/com/googlecode/d2j/dex/Dex2jar.java
++++ b/dex-translator/src/main/java/com/googlecode/d2j/dex/Dex2jar.java
+@@ -38,6 +38,7 @@ import com.googlecode.d2j.converter.IR2JConverter;
+ import com.googlecode.d2j.node.DexFileNode;
+ import com.googlecode.d2j.reader.DexFileReader;
+ import com.googlecode.d2j.reader.zip.ZipUtil;
++import com.googlecode.dex2jar.ir.ts.NewTransformer;
+ import com.googlecode.dex2jar.ir.IrMethod;
+ import com.googlecode.dex2jar.ir.stmt.LabelStmt;
+ import com.googlecode.dex2jar.ir.stmt.Stmt;
+@@ -279,14 +280,20 @@ public class Dex2jar {
+ 
+     public void to(Path file) throws IOException {
+         if (Files.exists(file) && Files.isDirectory(file)) {
+-            doTranslate(file);
++            translateAndRestore(file);
+         } else {
+             try (FileSystem fs = createZip(file)) {
+-                doTranslate(fs.getPath("/"));
++                translateAndRestore(fs.getPath("/"));
+             }
+         }
+     }
+ 
++    private void translateAndRestore(Path dist) throws IOException {
++        NewTransformer.REDIRECTED.clear();
++        doTranslate(dist);
++        ConstructorRestorer.restore(dist);
++    }
++
+     private static FileSystem createZip(Path output) throws IOException {
+         Map<String, Object> env = new HashMap<>();
+         env.put("create", "true");

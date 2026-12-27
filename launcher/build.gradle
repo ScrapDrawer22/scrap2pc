@@ -1,0 +1,116 @@
+import org.eclipse.jgit.ignore.IgnoreNode
+
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'org.ow2.asm:asm-commons:9.7.1'
+        classpath 'org.eclipse.jgit:org.eclipse.jgit:5.13.3.202401111512-r'
+    }
+}
+
+plugins {
+    id 'application'
+}
+
+def jdkDir = layout.buildDirectory.dir('jdk')
+def jdkFiles = [
+        windows: 'jdk8-windows.zip',
+        linux: 'jdk8-linux.tar.gz'
+]
+
+application {
+    mainClass = 'me.scrap.launcher.Main'
+}
+
+tasks.named('run', JavaExec) {
+    workingDir = rootDir
+}
+
+run {
+    systemProperty 'rootproj', System.getProperty('rootproj', rootProject.projectDir.absolutePath)
+}
+
+
+tasks.register('downloadJdks') {
+    outputs.dir(jdkDir)
+    doLast {
+        jdkFiles.each { os, name ->
+            def dest = jdkDir.get().file(name).asFile
+            if (dest.exists()) return
+            def conn = new URL("https://api.adoptium.net/v3/binary/latest/8/ga/$os/x64/jdk/hotspot/normal/eclipse").openConnection()
+            conn.setRequestProperty('User-Agent', "scrap2pc/$rootProject.version")
+            def tmp = new File(dest.path + '.part')
+            conn.inputStream.withCloseable { input -> tmp.withOutputStream { it << input } }
+            if (!tmp.renameTo(dest)) throw new GradleException("Could not save $dest")
+        }
+    }
+}
+
+def projectFiles = {
+    def result = []
+    def walk
+    walk = { File dir, String prefix, List rules ->
+        def ignoreFile = new File(dir, '.gitignore')
+        if (ignoreFile.isFile()) {
+            def node = new IgnoreNode()
+            ignoreFile.withInputStream { node.parse(it) }
+            rules = [[node, prefix]] + rules
+        }
+        dir.listFiles().each { f ->
+            def path = prefix + f.name
+            def isDir = f.isDirectory()
+
+            if (f.name == '.git') return
+
+            Boolean ignored = null
+            for (rule in rules) {
+                ignored = rule[0].checkIgnored(path.substring(rule[1].length()), isDir)
+                if (ignored != null) break
+            }
+            if (ignored) return
+
+            if (isDir) walk(f, path + '/', rules)
+            else result << path
+        }
+    }
+    walk(rootDir, '', [])
+    result
+}
+
+def packageTasks = jdkFiles.collect { os, jdkName ->
+    tasks.register("package${os.capitalize()}", Zip) {
+        dependsOn 'downloadJdks'
+        destinationDirectory = rootProject.layout.buildDirectory.dir('package')
+        archiveFileName = "scrap2jar-${os}.zip"
+
+        projectFiles().each { path ->
+            from(rootProject.file(path)) { into(new File(path).parent ?: '') }
+        }
+        from({
+            def archive = jdkDir.get().file(jdkName).asFile
+            os == 'windows' ? zipTree(archive) : tarTree(archive)
+        }) {
+            into "jdk/$os"
+            includeEmptyDirs = false
+
+            eachFile { details ->
+                def parts = details.relativePath.segments.toList()
+                details.relativePath = new RelativePath(true, (parts.take(2) + parts.drop(3)) as String[])
+            }
+        }
+
+        from(file(os == 'windows' ? 'scripts/run.bat' : 'scripts/run.sh')) {
+            fileMode = 0755
+        }
+        from(file(os == 'windows' ? 'scripts/run_game.bat' : 'scripts/run_game.sh')) {
+            fileMode = 0755
+        }
+    }
+}
+
+tasks.register('packageAll') {
+    dependsOn packageTasks
+}
+

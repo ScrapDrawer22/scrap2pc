@@ -1,0 +1,19 @@
+--- a/dex-tools/build.gradle
++++ b/dex-tools/build.gradle
+@@ -38,3 +38,18 @@
+
+ artifacts.archives distZip
+
++task fatJar(type: Jar) {
++    baseName = 'd2j'
++    classifier = 'all'
++    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
++
++    dependsOn configurations.runtimeClasspath
++    from sourceSets.main.output
++    from {
++        configurations.runtimeClasspath
++            .findAll { !(it.name ==~ /(antlr-\d|antlr4-\d|ST4|icu4j|javax\.json|org\.abego).*/) }
++            .collect { it.isDirectory() ? it : zipTree(it) }
++    }
++}
