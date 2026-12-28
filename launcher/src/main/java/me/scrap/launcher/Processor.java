@@ -247,7 +247,14 @@ public class Processor {
                 command.add("/c");
             }
 
-            command.add(new File(rootProj, wrapper).getAbsolutePath());
+            String path = new File(rootProj, wrapper).getAbsolutePath();
+            if (windows) {
+                command.add("call");
+                command.add("\""+path+"\"");
+            } else {
+                command.add(path);
+            }
+
             command.add("--no-daemon");
             command.add(task);
 
