@@ -10,6 +10,8 @@ Rather than distributing the final patched game, Scrap2pc only contains the inst
 
 ## Installation & Running
 
+Tutorial: https://youtu.be/dKEVliiL2iA
+
 Currently, you cannot install Scrap2pc, installation will be supported later.
 
 You can still run the game by follow these steps:
